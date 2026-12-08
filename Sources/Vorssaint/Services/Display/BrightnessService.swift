@@ -157,6 +157,9 @@ final class BrightnessService: ObservableObject {
         var extendedDimming = false
         var lastDDCValue: UInt16?
         var chipAddress: UInt32
+        /// A `.software` route that dims with `SoftwareDimOverlay` instead of
+        /// the gamma curve, which Sidecar's streamed picture never shows.
+        var overlay = false
     }
 
     private var deferredRestoration = BrightnessSupport.DeferredDisplayRestoration()
@@ -325,6 +328,9 @@ final class BrightnessService: ObservableObject {
     /// is in here its live curve is ours, not its own, so it is never read
     /// back as a baseline. Touched only on the work queue.
     private var dimmedDisplays = Set<CGDirectDisplayID>()
+    /// Displays darkened by an overlay window instead. Touched only on the
+    /// work queue; the windows themselves live on the main thread.
+    private var overlayDimmedDisplays = Set<CGDirectDisplayID>()
 
     private struct GammaTable {
         var red: [CGGammaValue]
@@ -728,6 +734,7 @@ final class BrightnessService: ObservableObject {
         BrightnessOSD.teardown()
         if !displays.isEmpty { displays = [] }
         if !drawableDisplays.isEmpty { drawableDisplays = [] }
+        SoftwareDimOverlay.shared.removeAll()
         // Queue on the work queue first so this lands AFTER any operation
         // already in flight, then hand the reconfigurations to the main
         // thread, which is the only place they may run (see
@@ -1221,6 +1228,7 @@ final class BrightnessService: ObservableObject {
     /// `configureDisplay`).
     func restoreDisplaysBeforeTermination() {
         workQueue.sync { restoreAllGamma() }
+        SoftwareDimOverlay.shared.removeAll()
         restoreManagedDisplays()
     }
 
@@ -1253,6 +1261,7 @@ final class BrightnessService: ObservableObject {
         }
         gammaBaselines = [:]
         dimmedDisplays = []
+        overlayDimmedDisplays = []
     }
 
     // MARK: - Displays switched off by this app
@@ -2269,25 +2278,35 @@ final class BrightnessService: ObservableObject {
         var newAudioRoutes: [CGDirectDisplayID: AudioRoute] = [:]
         var externalNames: [(id: UInt32, name: String)] = []
         var virtualIDs = Set<CGDirectDisplayID>()
+        var overlayIndices: [Int] = []
         var systemResponses: [CGDirectDisplayID: Bool] = [:]
 
         for id in onlineIDs {
             let info = Self.displayInfoDictionary(id)
+            let isVirtual = info?["kCGDisplayIsVirtualDevice"] as? Bool ?? false
             // Read before the guard below, so the snapshot the panel decides
             // from covers every online display, exactly like the live reading
             // it replaces.
-            if (info?["kCGDisplayIsVirtualDevice"] as? Bool ?? false) { virtualIDs.insert(id) }
+            if isVirtual { virtualIDs.insert(id) }
             // A display mirroring another keeps its own row, unlike virtual
             // and AirPlay ones: the picture is shared, the backlight is not.
             // Skipping mirrors took a MacBook panel mirroring a monitor off
             // every Displays surface.
-            if let info,
-               (info["kCGDisplayIsVirtualDevice"] as? Bool ?? false)
-                || (info["kCGDisplayIsAirPlay"] as? Bool ?? false) {
-                continue
-            }
+            let isSidecar = Self.isSidecar(info: info, isVirtual: isVirtual)
+            guard BrightnessSupport.listsForBrightness(
+                isVirtual: isVirtual, isAirPlay: info?["kCGDisplayIsAirPlay"] as? Bool ?? false,
+                isSidecar: isSidecar) else { continue }
             let isBuiltIn = CGDisplayIsBuiltin(id) != 0
             let name = Self.displayName(id, info: info, screenNames: screenNames)
+            if isSidecar, activeTopology.contains(id) {
+                // No backlight, no I2C channel and a gamma curve the stream
+                // ignores: the overlay pass below gives it its slider.
+                overlayIndices.append(built.count)
+                built.append(BrightnessDisplay(id: id, name: name, isBuiltIn: false,
+                                               method: .software, isActive: true,
+                                               brightness: 1, readable: true))
+                continue
+            }
             let externalIdentity = isBuiltIn ? nil : Self.displayIdentity(id, info: info)
             if let externalIdentity {
                 externalDisplays.append((built.count, externalIdentity))
@@ -2617,6 +2636,27 @@ final class BrightnessService: ObservableObject {
                 _ = applySoftwareDim(id, value: value)
             }
         }
+        for index in overlayIndices {
+            let id = built[index].id
+            stateLock.lock()
+            var value = BrightnessSupport.softwareDimToRestore(
+                remembered: rememberedLevel(for: id),
+                appliedByApp: overlayDimmedDisplays.contains(id))
+            stateLock.unlock()
+            if !previousTopology.contains(id) {
+                value = BrightnessSupport.reconnectedDimLevel(value)
+            }
+            built[index].brightness = value
+            newRoutes[id] = Route(method: .software, service: nil, maximum: 100,
+                                  chipAddress: BrightnessSupport.chipAddress, overlay: true)
+            applyOverlayDim(id, value: value)
+        }
+        // A display that left, or stopped being dimmed by overlay, keeps no
+        // dark window behind.
+        let overlayIDs = Set(newRoutes.filter(\.value.overlay).keys)
+        for id in overlayDimmedDisplays where !overlayIDs.contains(id) {
+            applyOverlayDim(id, value: 1)
+        }
         // Speaker and luminance controls are independent VCP codes. Use the
         // same registry snapshot and paced queue for every brightness route.
         let speakerScores = speakerCandidates.flatMap { candidate in
@@ -2789,7 +2829,9 @@ final class BrightnessService: ObservableObject {
                                                                 maximum: route.maximum)
                 writeSucceeded = writeDDCLuminance(deviceValue, to: id, route: route, service: service)
             case .software:
-                writeSucceeded = applySoftwareDim(id, value: value)
+                writeSucceeded = route.overlay
+                    ? applyOverlayDim(id, value: value)
+                    : applySoftwareDim(id, value: value)
             }
             Self.log.log("wrote display \(id) route \(String(describing: route.method), privacy: .public) level \(value) ok \(writeSucceeded)")
             if route.method == .ddc, !writeSucceeded, route.ddcReadable == false,
@@ -2923,6 +2965,18 @@ final class BrightnessService: ObservableObject {
         let applied = CGSetDisplayTransferByTable(id, baseline.count, red, green, blue) == .success
         if applied { dimmedDisplays.insert(id) }
         return applied
+    }
+
+    @discardableResult
+    private func applyOverlayDim(_ id: CGDirectDisplayID, value: Double) -> Bool {
+        let alpha = BrightnessSupport.overlayDimAlpha(for: value)
+        if alpha > 0.001 { overlayDimmedDisplays.insert(id) } else { overlayDimmedDisplays.remove(id) }
+        DispatchQueue.main.async { [weak self] in
+            // A write queued before teardown must not bring a window back.
+            let shown = (self?.running ?? false) ? alpha : 0
+            SoftwareDimOverlay.shared.setAlpha(shown, for: id)
+        }
+        return true
     }
 
     // MARK: - DDC transactions (work queue)
@@ -3617,6 +3671,14 @@ final class BrightnessService: ObservableObject {
     private static func displayInfoDictionary(_ id: CGDirectDisplayID) -> NSDictionary? {
         guard let create = BrightnessBridge.createInfoDictionary else { return nil }
         return create(id)?.takeRetainedValue() as NSDictionary?
+    }
+
+    private static func isSidecar(info: NSDictionary?, isVirtual: Bool) -> Bool {
+        let names = info?["DisplayProductName"] as? [String: String]
+        return BrightnessSupport.isSidecar(
+            isVirtual: isVirtual,
+            productName: names?["en_US"] ?? names?.first?.value,
+            previewIcon: info?["display-resolution-preview-icon"] as? String)
     }
 
     private static func displayName(_ id: CGDirectDisplayID, info: NSDictionary?,

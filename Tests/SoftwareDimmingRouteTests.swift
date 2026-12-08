@@ -155,10 +155,13 @@ enum SoftwareDimmingRouteTests {
             9: Context.Service.GammaTable(fingerprint: "another-monitor"),
         ]
         restoration.dimmedDisplays = [display, 9]
+        restoration.overlayDimmedDisplays = [11]
         restoration.restoreAllGamma()
         expect(restoration.events == ["restore:7"]
                 && restoration.gammaBaselines.isEmpty && restoration.dimmedDisplays.isEmpty,
                "stopping restores only curves this app dimmed on the same monitor")
+        expect(restoration.overlayDimmedDisplays.isEmpty,
+               "stopping forgets every overlay dim along with the curves")
 
         Context.reset()
         let combined = Context.Service()
@@ -264,5 +267,32 @@ enum SoftwareDimmingRouteTests {
                 && unrouted.softwareDims.isEmpty
                 && unrouted.workQueue.jobs.isEmpty,
                "a display with no known DDC path is left alone entirely")
+
+        // Sidecar reports itself as a virtual device; values below are what
+        // an iPad Pro over Sidecar answered on macOS 27.
+        let sidecar = BrightnessSupport.isSidecar(
+            isVirtual: true, productName: "Sidecar Display",
+            previewIcon: "/System/Library/Displays/Contents/Resources/Overrides/Models/com.apple.ipad-pro-12point9-2.tiff")
+        expect(sidecar, "an iPad extending the Mac through Sidecar is recognised")
+        expect(BrightnessSupport.isSidecar(isVirtual: true, productName: nil,
+                                           previewIcon: "/Models/com.apple.ipad-air.tiff"),
+               "the iPad artwork alone identifies Sidecar when the name is missing")
+        expect(!BrightnessSupport.isSidecar(isVirtual: false, productName: "Sidecar Display", previewIcon: nil),
+               "only a virtual device can be Sidecar")
+        expect(!BrightnessSupport.isSidecar(isVirtual: true, productName: "Dummy 16:9", previewIcon: nil),
+               "other virtual screens are not mistaken for Sidecar")
+        expect(BrightnessSupport.listsForBrightness(isVirtual: true, isAirPlay: false, isSidecar: true),
+               "Sidecar gets a brightness row despite being virtual")
+        expect(!BrightnessSupport.listsForBrightness(isVirtual: true, isAirPlay: false, isSidecar: false)
+                && !BrightnessSupport.listsForBrightness(isVirtual: false, isAirPlay: true, isSidecar: false),
+               "other virtual and AirPlay screens stay off the Displays surfaces")
+        expect(BrightnessSupport.listsForBrightness(isVirtual: false, isAirPlay: false, isSidecar: false),
+               "physical displays are listed as before")
+        expect(BrightnessSupport.overlayDimAlpha(for: 1) == 0
+                && BrightnessSupport.overlayDimAlpha(for: 0) == 1
+                && abs(BrightnessSupport.overlayDimAlpha(for: 0.25) - 0.75) < 0.0001,
+               "the overlay darkens on the same linear scale as the gamma route")
+        expect(BrightnessSupport.overlayDimAlpha(for: 1.5) == 0 && BrightnessSupport.overlayDimAlpha(for: -1) == 1,
+               "out-of-range levels clamp instead of inverting the overlay")
     }
 }

@@ -457,6 +457,28 @@ enum BrightnessSupport {
         onlineDisplayIDs.intersection(activeDisplayIDs).subtracting(virtualDisplayIDs)
     }
 
+    /// An iPad extending the Mac through Sidecar. The system lists it as a
+    /// virtual device under Apple's virtual vendor code, so only its product
+    /// name or its iPad artwork tells it apart from other virtual screens.
+    static func isSidecar(isVirtual: Bool, productName: String?, previewIcon: String?) -> Bool {
+        guard isVirtual else { return false }
+        if productName?.localizedCaseInsensitiveContains("sidecar") == true { return true }
+        return previewIcon?.contains("com.apple.ipad") == true
+    }
+
+    /// Virtual and AirPlay screens stay off the Displays surfaces: they have
+    /// no backlight and often no picture of their own. Sidecar is the
+    /// exception, a real screen someone looks at, dimmed by an overlay.
+    static func listsForBrightness(isVirtual: Bool, isAirPlay: Bool, isSidecar: Bool) -> Bool {
+        isSidecar || !(isVirtual || isAirPlay)
+    }
+
+    /// The opacity of the black overlay that dims a screen whose gamma the
+    /// system ignores, matching the gamma route's linear scale.
+    static func overlayDimAlpha(for value: Double) -> Double {
+        1 - Double(softwareDimFactor(for: value))
+    }
+
     /// If a cable removal leaves the Mac with no drawable display, bring back
     /// one display this app switched off. Prefer the built-in panel so the
     /// portable Mac recovers without changing any other disabled display.
